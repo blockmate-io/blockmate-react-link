@@ -1,6 +1,7 @@
 type LinkQueryValue = string | number | boolean;
 export interface LinkExtraUrlParams extends Record<string, LinkQueryValue | null | undefined> {
     depositId?: string;
+    withdrawalId?: string;
     jwt?: string;
     lang?: string;
 }

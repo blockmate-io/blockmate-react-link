@@ -1820,48 +1820,77 @@ var TRUSTED_ORIGINS = [
   "https://link-cs.blockmate.io",
   "http://localhost:3000"
 ];
-var TAB_ID_SESSION_KEY = "bm_deposit_id";
+var OPERATION_SESSION_KEY = "bm_link_operation";
+var CALLBACK_TAB_SESSION_KEY = "bm_link_callback_tab";
 var TAB_ID_PREFIX = "blockmate";
 var KEY_TIMESTAMP_SUFFIX = "__ts";
-var MAX_STORED_DEPOSITS = 4;
+var CALLBACK_TTL_MS = 30 * 60 * 1e3;
 var OAUTH_QUERY_PARAM = "oauthConnectedAccount";
 var OAUTH_LOCAL_STORAGE_KEY = "oauth_connected_account";
 var DEPOSIT_OAUTH_SUCCESS_STEP = "oauth_success";
 var DEPOSIT_ID_PARAM = "deposit_id";
+var WITHDRAWAL_ID_PARAM = "withdrawal_id";
 var DEPOSIT_SUCCESS_PARAM = "success";
 var DEPOSIT_SUCCESS_PARAM_FOR_MERCHANT = "payment_success";
 var DEPOSIT_ERROR_STORAGE_KEY = "deposit_error";
-var DEPOSIT_JWT_LOCAL_STORAGE_KEY = "deposit_jwt";
-var DEPOSIT_LANG_LOCAL_STORAGE_KEY = "deposit_lang";
-var MODAL_TYPE_LOCAL_STORAGE_KEY = "modal_type";
+var JWT_SESSION_KEY = "jwt";
+var JWT_OVERRIDE_SESSION_KEY = "jwt_override";
+var LANG_SESSION_KEY = "lang";
+var MODAL_TYPE_SESSION_KEY = "modal_type";
+var EXTRA_PARAMS_SESSION_KEY = "extra_url_params";
 var BLOCKMATE_CLOSE_EVENT_NAME = "blockmate:close";
 var LINK_IFRAME_ID = "link-iframe";
 var SPINNER_ID = "iframe-loading-spinner";
+var REDIRECT_RECOVERY_ID = "blockmate-redirect-recovery";
 var hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 var isLinkMessageType = (value) => typeof value === "string" && hasOwn(EVENT_MESSAGES, value);
 var isIncomingMessageType = (value) => value === "init" || isLinkMessageType(value);
-var getTabId = () => {
+var getCallbackOperation = () => {
+  const params = new URLSearchParams(window.location.search);
+  const withdrawalId = params.get(WITHDRAWAL_ID_PARAM);
+  if (withdrawalId) return { kind: "withdrawal", id: withdrawalId };
+  const depositId = params.get(DEPOSIT_ID_PARAM);
+  return depositId ? { kind: "deposit", id: depositId } : null;
+};
+var getOwnedOperation = () => {
+  const active = runtimeWindow.__blockmateLinkRuntime?.activeOperation;
+  if (active) return active;
   try {
-    const params = new URLSearchParams(window.location.search);
-    const depositId = params.get(DEPOSIT_ID_PARAM);
-    if (depositId) {
-      return depositId;
+    const saved = JSON.parse(sessionStorage.getItem(OPERATION_SESSION_KEY) || "null");
+    if (saved && ["deposit", "withdrawal"].includes(saved.kind) && typeof saved.id === "string" && saved.id) {
+      return { kind: saved.kind, id: saved.id };
     }
-    return sessionStorage.getItem(TAB_ID_SESSION_KEY) || null;
-  } catch (error) {
+    return null;
+  } catch {
     return null;
   }
 };
+var operationKey = (operation) => `${operation.kind}:${operation.id}`;
+var getTabId = () => {
+  const operation = getOwnedOperation();
+  return operation ? operationKey(operation) : null;
+};
 var getNamespacedKey = (key, tabId) => {
   return tabId ? `${TAB_ID_PREFIX}:${tabId}:${key}` : key;
+};
+var getSessionStorageItem = (key) => sessionStorage.getItem(getNamespacedKey(key, getTabId()));
+var setSessionStorageItem = (key, value) => {
+  sessionStorage.setItem(getNamespacedKey(key, getTabId()), value);
+};
+var resolveJwt = (defaultJwt) => {
+  const storedJwt = getSessionStorageItem(JWT_SESSION_KEY);
+  if (storedJwt && getSessionStorageItem(JWT_OVERRIDE_SESSION_KEY) === "true") {
+    return storedJwt;
+  }
+  return defaultJwt || storedJwt || void 0;
 };
 var getLocalStorageItem = (key) => {
   const tabId = getTabId();
   const storageKey = getNamespacedKey(key, tabId);
   return localStorage.getItem(storageKey);
 };
-var setLocalStorageItem = (key, value) => {
-  const tabId = getTabId();
+var setLocalStorageItem = (key, value, operation) => {
+  const tabId = operation ? operationKey(operation) : null;
   const storageKey = getNamespacedKey(key, tabId);
   localStorage.setItem(storageKey, value);
   if (tabId) {
@@ -1879,36 +1908,21 @@ var removeLocalStorageItem = (key) => {
     localStorage.removeItem(`${storageKey}${KEY_TIMESTAMP_SUFFIX}`);
   }
 };
-var cleanupOldDepositStorageKeys = () => {
+var cleanupExpiredCallbacks = () => {
   try {
     const namespacedPrefix = `${TAB_ID_PREFIX}:`;
-    const depositTimestamps = {};
-    for (let i = 0; i < localStorage.length; i += 1) {
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
       const key = localStorage.key(i);
       if (!key) {
         continue;
       }
       if (key.startsWith(namespacedPrefix) && key.endsWith(KEY_TIMESTAMP_SUFFIX)) {
-        const depositId = key.slice(namespacedPrefix.length).split(":")[0];
         const timestampValue = Number(localStorage.getItem(key));
-        if (Number.isFinite(timestampValue)) {
-          depositTimestamps[depositId] = Math.max(
-            depositTimestamps[depositId] || 0,
-            timestampValue
-          );
+        const valueKey = key.slice(0, -KEY_TIMESTAMP_SUFFIX.length);
+        if ((valueKey.endsWith(`:${OAUTH_LOCAL_STORAGE_KEY}`) || valueKey.endsWith(`:${DEPOSIT_ERROR_STORAGE_KEY}`)) && Number.isFinite(timestampValue) && Date.now() - timestampValue > CALLBACK_TTL_MS) {
+          localStorage.removeItem(valueKey);
+          localStorage.removeItem(key);
         }
-      }
-    }
-    const newestDepositIds = Object.entries(depositTimestamps).sort((a, b) => b[1] - a[1]).slice(0, MAX_STORED_DEPOSITS).map(([depositId]) => depositId);
-    const newestDepositSet = new Set(newestDepositIds);
-    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
-      const key = localStorage.key(i);
-      if (!key || !key.startsWith(namespacedPrefix)) {
-        continue;
-      }
-      const depositId = key.slice(namespacedPrefix.length).split(":")[0];
-      if (!newestDepositSet.has(depositId)) {
-        localStorage.removeItem(key);
       }
     }
   } catch (error) {
@@ -1917,6 +1931,9 @@ var cleanupOldDepositStorageKeys = () => {
 var getRuntime = () => {
   if (!runtimeWindow.__blockmateLinkRuntime) {
     runtimeWindow.__blockmateLinkRuntime = {
+      activeOperation: null,
+      opening: false,
+      openRequestId: 0,
       depositSuccessIntervalId: null,
       localStorageIntervalId: null,
       oauthSuccessIntervalId: null
@@ -1926,6 +1943,8 @@ var getRuntime = () => {
 };
 var destroyLinkModal = () => {
   const runtime = getRuntime();
+  runtime.opening = false;
+  runtime.openRequestId += 1;
   if (runtime.depositSuccessIntervalId !== null) {
     window.clearInterval(runtime.depositSuccessIntervalId);
     runtime.depositSuccessIntervalId = null;
@@ -1945,38 +1964,65 @@ var destroyLinkModal = () => {
   iframe?.remove();
   const spinner = document.getElementById(SPINNER_ID);
   spinner?.remove();
+  document.getElementById(REDIRECT_RECOVERY_ID)?.remove();
 };
 var handleOpen = (message = "linkConnect", accountId, oauthConnectedAccount, extraUrlParams) => {
   if (!isLinkMessageType(message)) {
     message = "linkConnect";
   }
-  cleanupOldDepositStorageKeys();
-  if (extraUrlParams?.depositId) {
-    sessionStorage.setItem(TAB_ID_SESSION_KEY, extraUrlParams.depositId);
+  const runtime = getRuntime();
+  if (runtime.opening || document.getElementById(LINK_IFRAME_ID)) return;
+  cleanupExpiredCallbacks();
+  const isWithdrawal = message === "withdrawal" || message === "directWithdrawal";
+  const isPayment = isWithdrawal || message === "deposit" || message === "directDeposit";
+  const operationId = isWithdrawal ? extraUrlParams?.withdrawalId : extraUrlParams?.depositId;
+  if (isPayment && !operationId) {
+    throw new Error("A depositId or withdrawalId is required to open a payment");
   }
-  if (extraUrlParams?.jwt) {
-    setLocalStorageItem(DEPOSIT_JWT_LOCAL_STORAGE_KEY, extraUrlParams.jwt);
+  const operation = operationId ? { kind: isWithdrawal ? "withdrawal" : "deposit", id: operationId } : null;
+  runtime.opening = true;
+  const openRequestId = ++runtime.openRequestId;
+  try {
+    sessionStorage.removeItem(CALLBACK_TAB_SESSION_KEY);
+    runtime.activeOperation = operation;
+    if (operation) {
+      sessionStorage.setItem(OPERATION_SESSION_KEY, JSON.stringify(operation));
+    } else {
+      sessionStorage.removeItem(OPERATION_SESSION_KEY);
+    }
+    if (extraUrlParams?.jwt) {
+      setSessionStorageItem(JWT_SESSION_KEY, extraUrlParams.jwt);
+      setSessionStorageItem(JWT_OVERRIDE_SESSION_KEY, "true");
+    } else {
+      sessionStorage.removeItem(getNamespacedKey(JWT_OVERRIDE_SESSION_KEY, getTabId()));
+    }
+    if (extraUrlParams?.lang) {
+      setSessionStorageItem(LANG_SESSION_KEY, extraUrlParams.lang);
+    }
+    const storedLang = getSessionStorageItem(LANG_SESSION_KEY);
+    const mergedExtraUrlParams = {
+      ...extraUrlParams ?? {}
+    };
+    if (!hasOwn(mergedExtraUrlParams, "lang") && storedLang) {
+      mergedExtraUrlParams.lang = storedLang;
+    }
+    setSessionStorageItem(MODAL_TYPE_SESSION_KEY, message);
+    const { jwt: _jwt, ...resumeParams } = mergedExtraUrlParams;
+    setSessionStorageItem(EXTRA_PARAMS_SESSION_KEY, JSON.stringify(resumeParams));
+    window.parent.postMessage(
+      {
+        type: message,
+        openRequestId,
+        accountId,
+        oauthConnectedAccount,
+        extraUrlParams: mergedExtraUrlParams
+      },
+      "*"
+    );
+  } catch (error) {
+    runtime.opening = false;
+    throw error;
   }
-  if (extraUrlParams?.lang) {
-    setLocalStorageItem(DEPOSIT_LANG_LOCAL_STORAGE_KEY, extraUrlParams.lang);
-  }
-  const storedLang = getLocalStorageItem(DEPOSIT_LANG_LOCAL_STORAGE_KEY);
-  const mergedExtraUrlParams = {
-    ...extraUrlParams ?? {}
-  };
-  if (!hasOwn(mergedExtraUrlParams, "lang") && storedLang) {
-    mergedExtraUrlParams.lang = storedLang;
-  }
-  setLocalStorageItem(MODAL_TYPE_LOCAL_STORAGE_KEY, message);
-  window.parent.postMessage(
-    {
-      type: message,
-      accountId,
-      oauthConnectedAccount,
-      extraUrlParams: mergedExtraUrlParams
-    },
-    "*"
-  );
 };
 var handleClose = (closePayload) => {
   let endResult;
@@ -2011,6 +2057,14 @@ var createLinkModal = ({
   }
   const runtime = getRuntime();
   destroyLinkModal();
+  let activeJwt = resolveJwt(jwt);
+  if (activeJwt) setSessionStorageItem(JWT_SESSION_KEY, activeJwt);
+  let redirectWindow = null;
+  let blockedRedirect = null;
+  const clearRedirectRecovery = () => {
+    blockedRedirect = null;
+    document.getElementById(REDIRECT_RECOVERY_ID)?.remove();
+  };
   const emitCloseEvent = (event) => {
     const operationId = event?.data?.operationId || void 0;
     const detail = {
@@ -2036,87 +2090,108 @@ var createLinkModal = ({
       window.dispatchEvent(customEvent);
     }
   };
+  let oauthCallbackPublished = false;
   const startOauthSuccessPolling = () => {
     runtime.oauthSuccessIntervalId = window.setInterval(() => {
       const params = new URLSearchParams(window.location.search);
       const maybeOauthConnectedAccount = params.get(OAUTH_QUERY_PARAM);
-      if (maybeOauthConnectedAccount) {
-        params.delete(OAUTH_QUERY_PARAM);
-        setLocalStorageItem(OAUTH_LOCAL_STORAGE_KEY, maybeOauthConnectedAccount);
-        window.close();
+      if (maybeOauthConnectedAccount && !oauthCallbackPublished) {
+        const callbackOperation = getCallbackOperation();
+        if (!callbackOperation && getSessionStorageItem(MODAL_TYPE_SESSION_KEY) !== "linkConnect") return;
+        setLocalStorageItem(
+          OAUTH_LOCAL_STORAGE_KEY,
+          maybeOauthConnectedAccount,
+          callbackOperation
+        );
+        const ownedOperation = getOwnedOperation();
+        const returnsToOwner = sessionStorage.getItem(CALLBACK_TAB_SESSION_KEY) !== "true" && (callbackOperation ? ownedOperation !== null && operationKey(ownedOperation) === operationKey(callbackOperation) : getSessionStorageItem(MODAL_TYPE_SESSION_KEY) === "linkConnect");
+        if (returnsToOwner) {
+          const returnUrl = new URL(window.location.href);
+          returnUrl.searchParams.delete(OAUTH_QUERY_PARAM);
+          window.history.replaceState(window.history.state, "", returnUrl.href);
+        } else {
+          window.close();
+        }
+        oauthCallbackPublished = true;
       }
     }, pollingTimeoutMs);
   };
+  let paymentCallbackPublished = false;
   const startDepositSuccessPolling = () => {
     runtime.depositSuccessIntervalId = window.setInterval(() => {
       const params = new URLSearchParams(window.location.search);
-      const maybeDepositIdParam = params.get(DEPOSIT_ID_PARAM);
+      const callbackOperation = getCallbackOperation();
       const maybeSuccessParam = String(
         params.get(DEPOSIT_SUCCESS_PARAM)
       ).toLowerCase();
-      if (!maybeDepositIdParam || !["true", "false"].includes(maybeSuccessParam)) {
+      if (paymentCallbackPublished || !callbackOperation || !["true", "false"].includes(maybeSuccessParam)) {
         return;
       }
       if (maybeSuccessParam === "true") {
-        setLocalStorageItem(DEPOSIT_ERROR_STORAGE_KEY, "success");
+        setLocalStorageItem(
+          DEPOSIT_ERROR_STORAGE_KEY,
+          "success",
+          callbackOperation
+        );
       } else if (maybeSuccessParam === "false") {
         const detailParam = params.get("detail");
-        setLocalStorageItem(DEPOSIT_ERROR_STORAGE_KEY, String(detailParam));
+        setLocalStorageItem(
+          DEPOSIT_ERROR_STORAGE_KEY,
+          String(detailParam),
+          callbackOperation
+        );
       }
+      paymentCallbackPublished = true;
       params.delete(DEPOSIT_SUCCESS_PARAM);
       params.delete("detail");
       params.set(DEPOSIT_SUCCESS_PARAM_FOR_MERCHANT, maybeSuccessParam);
-      location.replace(
-        `${window.location.origin}${window.location.pathname}?${params.toString()}`
-      );
+      const returnUrl = new URL(window.location.href);
+      returnUrl.search = params.toString();
+      window.location.replace(returnUrl.href);
     }, pollingTimeoutMs);
   };
   const startLocalStoragePolling = () => {
     runtime.localStorageIntervalId = window.setInterval(() => {
+      const currentUrl = new URL(window.location.href);
+      if (sessionStorage.getItem(CALLBACK_TAB_SESSION_KEY) === "true" || currentUrl.searchParams.has(OAUTH_QUERY_PARAM) || currentUrl.searchParams.has(DEPOSIT_SUCCESS_PARAM)) return;
+      const modalType = getSessionStorageItem(MODAL_TYPE_SESSION_KEY);
+      if (!isLinkMessageType(modalType)) return;
+      if (modalType !== "linkConnect" && !getOwnedOperation()) return;
+      if (runtime.opening || document.getElementById(LINK_IFRAME_ID)) return;
       const oauthConnectedAccount = getLocalStorageItem(
         OAUTH_LOCAL_STORAGE_KEY
       );
-      const currentUrl = new URL(window.location.href);
-      const oauthQueryParamDeletedAlready = !currentUrl.searchParams.has(OAUTH_QUERY_PARAM);
       const depositError = getLocalStorageItem(DEPOSIT_ERROR_STORAGE_KEY);
-      const depositErrorParamDeletedAlready = !currentUrl.searchParams.has(
-        DEPOSIT_SUCCESS_PARAM
-      );
-      const modalType = getLocalStorageItem(MODAL_TYPE_LOCAL_STORAGE_KEY);
-      if (depositErrorParamDeletedAlready && typeof depositError === "string") {
-        const eventPath = isLinkMessageType(modalType) ? EVENT_MESSAGES[modalType] : "";
+      if (!oauthConnectedAccount && depositError === null) return;
+      const resumeUrl = new URL(EVENT_MESSAGES[modalType], url);
+      const savedParams = getSessionStorageItem(EXTRA_PARAMS_SESSION_KEY);
+      if (savedParams) {
+        const extraParams = JSON.parse(savedParams);
+        for (const [key, value] of Object.entries(extraParams)) {
+          if (value !== void 0 && value !== null && value !== "") {
+            resumeUrl.searchParams.append(key, String(value));
+          }
+        }
+      }
+      if (typeof depositError === "string") {
         createIframe(
-          new URL(eventPath, url).href,
+          resumeUrl.href,
           void 0,
           void 0,
           void 0,
           depositError
         );
         removeLocalStorageItem(DEPOSIT_ERROR_STORAGE_KEY);
-      } else if (oauthConnectedAccount && oauthQueryParamDeletedAlready) {
-        let path = EVENT_MESSAGES.linkConnect;
-        let step;
-        if (getLocalStorageItem(DEPOSIT_JWT_LOCAL_STORAGE_KEY)) {
-          if (modalType === "deposit") {
-            path = EVENT_MESSAGES.deposit;
-            step = DEPOSIT_OAUTH_SUCCESS_STEP;
-          } else if (modalType === "withdrawal") {
-            path = EVENT_MESSAGES.withdrawal;
-            step = DEPOSIT_OAUTH_SUCCESS_STEP;
-          }
-        }
+      } else if (oauthConnectedAccount) {
+        const step = modalType === "deposit" || modalType === "withdrawal" ? DEPOSIT_OAUTH_SUCCESS_STEP : void 0;
         createIframe(
-          new URL(path, url).href,
+          resumeUrl.href,
           void 0,
           oauthConnectedAccount,
           step,
           void 0
         );
-        const params = new URLSearchParams(window.location.search);
-        const maybeOauthConnectedAccount = params.get(OAUTH_QUERY_PARAM);
-        if (!maybeOauthConnectedAccount) {
-          removeLocalStorageItem(OAUTH_LOCAL_STORAGE_KEY);
-        }
+        removeLocalStorageItem(OAUTH_LOCAL_STORAGE_KEY);
       }
     }, pollingTimeoutMs);
   };
@@ -2163,15 +2238,18 @@ var createLinkModal = ({
       createSpinner();
       const parsedIframeUrl = new URL(iframeUrl);
       const parentUrl = new URL(window.location.href);
-      const tabId = getTabId();
-      if (tabId && !parentUrl.searchParams.has(DEPOSIT_ID_PARAM)) {
-        parentUrl.searchParams.set(DEPOSIT_ID_PARAM, tabId);
+      const operation = getOwnedOperation();
+      const operationIdParam = operation?.kind === "withdrawal" ? WITHDRAWAL_ID_PARAM : DEPOSIT_ID_PARAM;
+      if (operation) {
+        parentUrl.searchParams.delete(DEPOSIT_ID_PARAM);
+        parentUrl.searchParams.delete(WITHDRAWAL_ID_PARAM);
+        parentUrl.searchParams.set(operationIdParam, operation.id);
       }
       const parentUrlEncoded = import_buffer.Buffer.from(parentUrl.toString()).toString(
         "base64"
       );
-      const token = includeDefaultJwt && (jwt || getLocalStorageItem(DEPOSIT_JWT_LOCAL_STORAGE_KEY));
-      const storedLang = getLocalStorageItem(DEPOSIT_LANG_LOCAL_STORAGE_KEY);
+      const token = includeDefaultJwt ? activeJwt || getSessionStorageItem(JWT_SESSION_KEY) : void 0;
+      const storedLang = getSessionStorageItem(LANG_SESSION_KEY);
       const mergedAdditionalUrlParams = {
         ...additionalUrlParams ?? {}
       };
@@ -2182,8 +2260,14 @@ var createLinkModal = ({
       }
       const params = new URLSearchParams(window.location.search);
       const providerNameParam = params.get("providerName");
-      if (tabId && !parsedIframeUrl.searchParams.has(DEPOSIT_ID_PARAM)) {
-        mergedAdditionalUrlParams[DEPOSIT_ID_PARAM] = tabId;
+      if (operation && !parsedIframeUrl.searchParams.has(operationIdParam)) {
+        mergedAdditionalUrlParams[operationIdParam] = operation.id;
+      }
+      if (operation) {
+        const idParam = operation.kind === "withdrawal" ? "withdrawalId" : "depositId";
+        if (!parsedIframeUrl.searchParams.has(idParam)) {
+          mergedAdditionalUrlParams[idParam] = operation.id;
+        }
       }
       const urlParamsArray = [
         ["jwt", token],
@@ -2194,21 +2278,19 @@ var createLinkModal = ({
         ["parentUrlEncoded", parentUrlEncoded],
         ...Object.entries(mergedAdditionalUrlParams)
       ];
-      const filteredUrlParamsArray = urlParamsArray.filter(
-        ([, value]) => value !== void 0 && value !== null && value !== ""
-      );
-      let urlParams = filteredUrlParamsArray.map(([key, value]) => `${key}=${String(value)}`).join("&");
-      if (iframeUrl.includes("?")) {
-        urlParams = urlParams.length > 0 ? `&${urlParams}` : "";
-      } else if (urlParams.length > 0) {
-        urlParams = `?${urlParams}`;
+      for (const [key, value] of urlParamsArray) {
+        if (value !== void 0 && value !== null && value !== "") {
+          parsedIframeUrl.searchParams.append(key, String(value));
+        }
       }
-      let urlWithParams = `${iframeUrl}${urlParams}`;
       if (oauthConnectedAccount) {
-        urlWithParams += `&${OAUTH_QUERY_PARAM}=${oauthConnectedAccount}`;
+        parsedIframeUrl.searchParams.append(
+          OAUTH_QUERY_PARAM,
+          oauthConnectedAccount
+        );
       }
       const iframe = document.createElement("iframe");
-      iframe.setAttribute("src", urlWithParams);
+      iframe.setAttribute("src", parsedIframeUrl.href);
       iframe.setAttribute("style", iframeStyle);
       iframe.setAttribute("id", LINK_IFRAME_ID);
       iframe.setAttribute("allow", "camera");
@@ -2220,10 +2302,12 @@ var createLinkModal = ({
     }
   };
   const removeIframe = (event) => {
+    clearRedirectRecovery();
     const iframe = document.getElementById(LINK_IFRAME_ID);
     if (iframe) {
       iframe.remove();
     }
+    document.getElementById(SPINNER_ID)?.remove();
     if (event.data.url) {
       window.location.assign(event.data.url);
     }
@@ -2233,10 +2317,67 @@ var createLinkModal = ({
     }
     emitCloseEvent(event);
   };
+  const openRedirectWindow = (targetUrl) => {
+    try {
+      redirectWindow = window.open("about:blank", "_blank");
+      if (!redirectWindow) return false;
+      redirectWindow.sessionStorage.setItem(CALLBACK_TAB_SESSION_KEY, "true");
+      redirectWindow.location.replace(targetUrl);
+      return true;
+    } catch {
+      redirectWindow?.close();
+      redirectWindow = null;
+      return false;
+    }
+  };
+  const showRedirectRecovery = (event) => {
+    const closeEvent = blockedRedirect?.closeEvent ?? null;
+    blockedRedirect = { event, closeEvent };
+    document.getElementById(REDIRECT_RECOVERY_ID)?.remove();
+    const recovery = document.createElement("div");
+    recovery.setAttribute("id", REDIRECT_RECOVERY_ID);
+    recovery.setAttribute("role", "alert");
+    recovery.setAttribute(
+      "style",
+      "position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:102;box-sizing:border-box;width:calc(100% - 32px);max-width:480px;padding:16px;background:white;color:#111;border:1px solid #ccc;border-radius:8px;box-shadow:0 4px 16px #0003;font:16px/1.5 sans-serif;"
+    );
+    const lang = getSessionStorageItem(LANG_SESSION_KEY) || additionalUrlParams?.lang || "";
+    const isSlovak = lang.toLowerCase().startsWith("sk");
+    const message = document.createElement("p");
+    message.textContent = isSlovak ? "Prehliada\u010D zablokoval okno poskytovate\u013Ea. Otvor\xEDte ho tla\u010Didlom Pokra\u010Dova\u0165." : "Your browser blocked the provider window. Select Continue to open it.";
+    const retry = document.createElement("button");
+    retry.setAttribute("type", "button");
+    retry.textContent = isSlovak ? "Pokra\u010Dova\u0165" : "Continue";
+    retry.addEventListener("click", () => {
+      const pending = blockedRedirect;
+      const iframe = document.getElementById(LINK_IFRAME_ID);
+      if (!pending || iframe?.contentWindow !== pending.event.source) return;
+      const targetUrl = pending.event.data.targetUrl;
+      if (!targetUrl || !openRedirectWindow(targetUrl)) return;
+      const pendingClose = pending.closeEvent;
+      clearRedirectRecovery();
+      if (pendingClose) removeIframe(pendingClose);
+    });
+    const dismiss = document.createElement("button");
+    dismiss.setAttribute("type", "button");
+    dismiss.textContent = isSlovak ? "Zavrie\u0165" : "Close";
+    dismiss.addEventListener("click", () => {
+      const pending = blockedRedirect;
+      if (!pending) return;
+      removeIframe(pending.closeEvent ?? {
+        origin: pending.event.origin,
+        data: { endResult: "redirect", operationId: getOwnedOperation()?.id }
+      });
+    });
+    recovery.appendChild(message);
+    recovery.appendChild(retry);
+    recovery.appendChild(dismiss);
+    body.appendChild(recovery);
+    retry.focus();
+  };
   startDepositSuccessPolling();
   startOauthSuccessPolling();
   startLocalStoragePolling();
-  let redirectWindow = null;
   window.onmessage = function(event) {
     const eventType = event.data?.type;
     if (!isIncomingMessageType(eventType)) {
@@ -2246,12 +2387,24 @@ var createLinkModal = ({
       if (!TRUSTED_ORIGINS.includes(event.origin)) {
         return null;
       }
+      const iframe = document.getElementById(LINK_IFRAME_ID);
+      if (!iframe?.contentWindow || event.source !== iframe.contentWindow) {
+        return null;
+      }
+      const operation = getOwnedOperation();
+      if (operation && event.data.operationId != null && String(event.data.operationId) !== operation.id) {
+        return null;
+      }
     }
     if (eventType === "init") {
-      removeLocalStorageItem(OAUTH_LOCAL_STORAGE_KEY);
+      return null;
     } else if (eventType === "close") {
-      if (jwt) {
-        setLocalStorageItem(DEPOSIT_JWT_LOCAL_STORAGE_KEY, jwt);
+      if (blockedRedirect) {
+        blockedRedirect.closeEvent = event;
+        return null;
+      }
+      if (activeJwt) {
+        setSessionStorageItem(JWT_SESSION_KEY, activeJwt);
       }
       removeIframe(event);
     } else if (eventType === "redirect") {
@@ -2259,19 +2412,19 @@ var createLinkModal = ({
       if (!targetUrl) {
         return null;
       }
-      if (jwt) {
-        setLocalStorageItem(DEPOSIT_JWT_LOCAL_STORAGE_KEY, jwt);
+      if (activeJwt) {
+        setSessionStorageItem(JWT_SESSION_KEY, activeJwt);
       }
       if (event.data.inNewTab) {
-        redirectWindow = window.open(targetUrl, "_blank");
-        if (!redirectWindow) {
-          console.error("Redirect blocked by browser popup blocker", {
-            targetUrl,
-            inNewTab: true,
-            origin: event.origin
-          });
+        if (!openRedirectWindow(targetUrl)) {
+          showRedirectRecovery(event);
+          return null;
         }
+        const pendingClose = blockedRedirect?.closeEvent;
+        clearRedirectRecovery();
+        if (pendingClose) removeIframe(pendingClose);
       } else {
+        clearRedirectRecovery();
         redirectWindow = null;
         window.location.assign(targetUrl);
       }
@@ -2281,19 +2434,32 @@ var createLinkModal = ({
       }
       redirectWindow = null;
     } else {
-      let urlParams = Object.entries(event?.data?.extraUrlParams ?? {}).map(([key, value]) => `${key}=${value}`).join("&");
-      if (urlParams.length > 0) {
-        urlParams = `?${urlParams}`;
+      if (event.source === window && event.data.openRequestId !== void 0 && (!runtime.opening || event.data.openRequestId !== runtime.openRequestId)) {
+        return null;
       }
-      const includeDefaultJwt = !event.data.extraUrlParams?.jwt;
-      createIframe(
-        new URL(`${EVENT_MESSAGES[eventType]}${urlParams}`, url).href,
-        event.data?.accountId,
-        event.data?.oauthConnectedAccount,
-        void 0,
-        void 0,
-        includeDefaultJwt
-      );
+      try {
+        const iframeUrl = new URL(EVENT_MESSAGES[eventType], url);
+        for (const [key, value] of Object.entries(event.data.extraUrlParams ?? {})) {
+          if (value !== void 0 && value !== null && value !== "") {
+            iframeUrl.searchParams.append(key, String(value));
+          }
+        }
+        const includeDefaultJwt = !event.data.extraUrlParams?.jwt;
+        if (!document.getElementById(LINK_IFRAME_ID)) {
+          activeJwt = event.data.extraUrlParams?.jwt || resolveJwt(jwt);
+          if (activeJwt) setSessionStorageItem(JWT_SESSION_KEY, activeJwt);
+        }
+        createIframe(
+          iframeUrl.href,
+          event.data?.accountId,
+          event.data?.oauthConnectedAccount,
+          void 0,
+          void 0,
+          includeDefaultJwt
+        );
+      } finally {
+        runtime.opening = false;
+      }
     }
   };
 };

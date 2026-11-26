@@ -27,7 +27,7 @@ export type LinkModalProps = CreateLinkModalOptions
 export const LinkModal = ({
   jwt,
   url = 'https://link.blockmate.io/',
-  cleanupActions = {},
+  cleanupActions,
   additionalUrlParams = null,
   pollingTimeoutMs = 1000
 }: LinkModalProps): null => {

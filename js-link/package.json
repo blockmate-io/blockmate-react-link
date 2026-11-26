@@ -27,6 +27,7 @@
     "build": "tsc -p tsconfig.json && esbuild src/index.ts --bundle --format=cjs --outfile=dist/index.js --platform=browser && esbuild src/index.ts --bundle --format=esm --outfile=dist/index.modern.mjs --platform=browser && esbuild src/index.ts --bundle --format=iife --global-name=BlockmateJSLink --outfile=dist/index.iife.js --platform=browser",
     "start": "npm run build",
     "prepare": "npm run build",
+    "test": "node --test test/*.test.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {

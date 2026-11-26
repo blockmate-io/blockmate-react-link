@@ -13,7 +13,7 @@ import {
 var LinkModal = ({
   jwt,
   url = "https://link.blockmate.io/",
-  cleanupActions = {},
+  cleanupActions,
   additionalUrlParams = null,
   pollingTimeoutMs = 1e3
 }) => {

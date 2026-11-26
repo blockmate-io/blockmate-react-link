@@ -36,7 +36,7 @@ var import_blockmate_js_link = require("@blockmate.io/blockmate-js-link");
 var LinkModal = ({
   jwt,
   url = "https://link.blockmate.io/",
-  cleanupActions = {},
+  cleanupActions,
   additionalUrlParams = null,
   pollingTimeoutMs = 1e3
 }) => {
